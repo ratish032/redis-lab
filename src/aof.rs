@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::commands;
+use crate::commands::{self, Source};
 use crate::db::Store;
 use crate::resp::{self, Value};
 
@@ -53,7 +53,7 @@ pub fn load(path: &Path, store: Store) -> io::Result<(Store, LoadReport)> {
     loop {
         match resp::parse(&bytes[used..]) {
             Ok(Some((command, len))) => {
-                if let Value::Error(msg) = commands::execute(command, &store) {
+                if let Value::Error(msg) = commands::execute(command, &store, Source::Internal) {
                     // Only commands that worked are logged, so this should not happen.
                     eprintln!("warning: command {} in the AOF failed: {msg}", count + 1);
                 }
@@ -71,6 +71,7 @@ pub fn load(path: &Path, store: Store) -> io::Result<(Store, LoadReport)> {
     }
     let mut store = store.into_inner().unwrap();
     store.set_loading(false);
+    store.expiry = crate::db::Expiry::default(); // back to normal expiry
 
     let truncated_bytes = bytes.len() - used;
     if truncated_bytes > 0 {
@@ -85,14 +86,14 @@ pub fn open(path: &Path) -> io::Result<File> {
 }
 
 /// Ask the operating system to put the file's data on the disk, once a second,
-/// forever. `file` is a second handle to the same file, so this never has to
-/// wait for the store's lock.
-pub async fn sync_every_second(file: File) {
-    let file = std::sync::Arc::new(file);
+/// forever. It takes a second handle to the file, so the slow part runs
+/// without holding the store's lock. (The handle is fetched each time because
+/// a rewrite replaces the file.)
+pub async fn sync_every_second(store: std::sync::Arc<Mutex<Store>>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tick.tick().await;
-        let file = std::sync::Arc::clone(&file);
+        let Some(file) = store.lock().unwrap().aof_handle() else { continue };
         // sync_data can take a while, so it runs on a thread meant for slow,
         // blocking work, not on the threads serving clients.
         let result = tokio::task::spawn_blocking(move || file.sync_data()).await;
@@ -189,17 +190,50 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_shrinks_the_file() {
+        let dir = temp_dir("rewrite");
+        let path = dir.join("a.aof");
+        let store = Mutex::new(Store::new());
+        store.lock().unwrap().enable_aof(open(&path).unwrap(), path.clone());
+        let run = |words: &[&str]| {
+            let request = Value::Array(Some(words.iter().map(|w| Value::bulk(*w)).collect()));
+            commands::execute(request, &store, Source::Client)
+        };
+        for _ in 0..100 {
+            run(&["INCR", "n"]);
+        }
+        run(&["SET", "t", "x", "PXAT", "99999999999999"]);
+        run(&["SET", "gone", "x"]);
+        run(&["DEL", "gone"]);
+        store.lock().unwrap().flush_log().unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+
+        assert_eq!(run(&["BGREWRITEAOF"]), Value::Simple("AOF rewritten".into()));
+        run(&["INCR", "n"]); // goes into the new file
+        store.lock().unwrap().flush_log().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < before / 10);
+
+        let (mut copy, report) = load(&path, Store::new()).unwrap();
+        assert_eq!(report.commands, 3);
+        let now = commands::now_ms();
+        assert_eq!(copy.get(b"n", now), Some(b"101".to_vec()));
+        assert_eq!(copy.get(b"t", now), Some(b"x".to_vec()));
+        assert_eq!(copy.get(b"gone", now), None);
+    }
+
+    #[test]
     fn logged_changes_reach_the_file() {
         let dir = temp_dir("write");
         let path = dir.join("a.aof");
         let store = Mutex::new(Store::new());
-        store.lock().unwrap().enable_aof(open(&path).unwrap());
+        store.lock().unwrap().enable_aof(open(&path).unwrap(), path.clone());
         let run = |words: &[&str]| {
-            commands::execute(Value::Array(Some(words.iter().map(|w| Value::bulk(*w)).collect())), &store)
+            let request = Value::Array(Some(words.iter().map(|w| Value::bulk(*w)).collect()));
+            commands::execute(request, &store, Source::Client)
         };
         run(&["SET", "k", "v"]);
         run(&["INCR", "n"]);
-        store.lock().unwrap().flush_aof().unwrap();
+        store.lock().unwrap().flush_log().unwrap();
 
         let (mut copy, report) = load(&path, Store::new()).unwrap();
         assert_eq!(report.commands, 2);

@@ -15,13 +15,17 @@
 //! argument instead of reading the clock itself. That lets the tests pretend
 //! time has passed without waiting.
 //!
-//! The store also keeps the append-only log (see `aof.rs`): each change is
-//! written into `pending`, and `flush_aof` copies it to the file.
+//! The store also keeps the log of changes: each change is written into
+//! `pending`, and `flush_log` copies it to the AOF file (see `aof.rs`) and
+//! sends it to replicas (see `replication.rs`).
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::path::PathBuf;
 
+use crate::rdb::RdbEntry;
+use crate::replication::Replication;
 use crate::resp::{encode, Value};
 
 struct Entry {
@@ -35,19 +39,39 @@ impl Entry {
     }
 }
 
+/// What to do when a command meets a key whose time is up.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Expiry {
+    /// Delete it and log a DEL. Normal on a master.
+    #[default]
+    Delete,
+    /// Act as if it is gone, but keep it. Used for clients of a replica: only
+    /// the master decides when a key is deleted, and sends a DEL.
+    Hide,
+    /// Treat it as still there. Used while replaying the AOF and while running
+    /// commands from the master: those commands were decided when the key was
+    /// still alive, so they must see it.
+    Ignore,
+}
+
 #[derive(Default)]
 pub struct Store {
     data: HashMap<Vec<u8>, Entry>,
     /// (expiry time, key) for every key that has one, sorted by time.
     expiries: BTreeSet<(u64, Vec<u8>)>,
-    /// True while the log file is being replayed at startup. Keys do not
-    /// expire then: the log itself says when each expired key was deleted.
+    /// How the current command treats expired keys (set by `commands`).
+    pub expiry: Expiry,
+    /// True while the AOF is being replayed at startup: nothing is logged.
     loading: bool,
-    /// True when changes should be logged.
-    recording: bool,
-    /// Logged changes not yet written to the file.
+    /// Logged changes not yet written to the file or sent to replicas.
     pending: Vec<u8>,
-    aof_file: Option<File>,
+    aof: Option<AofFile>,
+    pub repl: Replication,
+}
+
+struct AofFile {
+    file: File,
+    path: PathBuf,
 }
 
 /// Why INCR failed.
@@ -111,7 +135,11 @@ impl Store {
     }
 
     /// Remove keys whose time is up. Returns how many were removed.
+    /// A replica never does this: it waits for the master's DEL.
     pub fn sweep(&mut self, now: u64) -> usize {
+        if self.repl.is_replica() {
+            return 0;
+        }
         let mut removed = 0;
         while removed < SWEEP_LIMIT {
             // The first item in the sorted list expires soonest.
@@ -129,50 +157,105 @@ impl Store {
     }
 
     /// Number of keys stored, including expired ones not yet removed.
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
-    // ----- The append-only log -----
+    /// Every key that has not expired, for a snapshot.
+    pub fn snapshot(&self, now: u64) -> Vec<RdbEntry> {
+        self.data
+            .iter()
+            .filter(|(_, e)| !e.is_expired(now))
+            .map(|(k, e)| RdbEntry { key: k.clone(), value: e.value.clone(), expires_at: e.expires_at })
+            .collect()
+    }
 
-    /// Turn the expiry of keys off (while replaying the log) or back on.
+    /// Throw away all data and load `entries` instead (a replica receiving a
+    /// snapshot from its master).
+    pub fn replace_all(&mut self, entries: Vec<RdbEntry>) {
+        self.data.clear();
+        self.expiries.clear();
+        for e in entries {
+            self.set(e.key, e.value, e.expires_at);
+        }
+    }
+
+    // ----- The log of changes -----
+
+    /// While true, nothing is logged (used while replaying the AOF).
     pub fn set_loading(&mut self, loading: bool) {
         self.loading = loading;
     }
 
-    /// Start logging changes to `file`.
-    pub fn enable_aof(&mut self, file: File) {
-        self.recording = true;
-        self.aof_file = Some(file);
+    /// Start writing changes to the AOF `file`, found at `path`.
+    pub fn enable_aof(&mut self, file: File, path: PathBuf) {
+        self.aof = Some(AofFile { file, path });
+    }
+
+    /// A second handle to the AOF file, so it can be synced to disk without
+    /// holding the lock.
+    pub fn aof_handle(&self) -> Option<File> {
+        self.aof.as_ref().and_then(|a| a.file.try_clone().ok())
     }
 
     /// Log one change, as a command that repeats it when replayed.
     pub fn record(&mut self, parts: &[&[u8]]) {
-        if !self.recording {
+        // Skip the work when nobody will read the log.
+        if self.loading || !self.logging() {
             return;
         }
         let command = Value::Array(Some(parts.iter().map(|p| Value::bulk(*p)).collect()));
         encode(&command, &mut self.pending);
     }
 
-    /// Write logged changes to the file. This hands them to the operating
-    /// system; `aof::sync_every_second` makes sure they reach the disk.
-    pub fn flush_aof(&mut self) -> io::Result<()> {
+    /// True if changes go somewhere: an AOF file or replicas. (Tests always
+    /// log, so they can check what was logged.)
+    fn logging(&self) -> bool {
+        cfg!(test) || self.aof.is_some() || self.repl.wants_changes()
+    }
+
+    /// Write logged changes to the AOF file and send them to replicas.
+    /// Writing hands them to the operating system; `aof::sync_every_second`
+    /// makes sure they reach the disk.
+    pub fn flush_log(&mut self) -> io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        if let Some(file) = &mut self.aof_file {
-            file.write_all(&self.pending)?;
-        }
+        let written = match &mut self.aof {
+            Some(aof) => aof.file.write_all(&self.pending),
+            None => Ok(()),
+        };
+        self.repl.feed(&self.pending);
         self.pending.clear();
-        Ok(())
+        written
     }
 
-    /// Log changes without a file, so tests can read what was logged.
-    #[cfg(test)]
-    pub fn record_without_file(&mut self) {
-        self.recording = true;
+    /// Replace the AOF with the shortest log that rebuilds today's data: one
+    /// SET per key. Done after a replica loads a snapshot, and by BGREWRITEAOF.
+    /// The new file is written beside the old one, then renamed over it, so a
+    /// crash part-way leaves the old file whole.
+    pub fn rewrite_aof(&mut self, now: u64) -> io::Result<()> {
+        self.flush_log()?; // finish the old file first
+        let Some(aof) = &self.aof else { return Ok(()) };
+        let mut log = Vec::new();
+        for e in self.snapshot(now) {
+            let mut parts: Vec<&[u8]> = vec![b"SET", &e.key, &e.value];
+            let at = e.expires_at.map(|t| t.to_string());
+            if let Some(at) = &at {
+                parts.extend([&b"PXAT"[..], at.as_bytes()]);
+            }
+            encode(&Value::Array(Some(parts.iter().map(|p| Value::bulk(*p)).collect())), &mut log);
+        }
+        let mut temp_path = aof.path.clone().into_os_string();
+        temp_path.push(".rewrite");
+        let mut temp = File::create(&temp_path)?;
+        temp.write_all(&log)?;
+        temp.sync_all()?;
+        std::fs::rename(&temp_path, &aof.path)?;
+        let path = aof.path.clone();
+        let file = OpenOptions::new().append(true).open(&path)?;
+        self.aof = Some(AofFile { file, path });
+        Ok(())
     }
 
     #[cfg(test)]
@@ -182,10 +265,16 @@ impl Store {
 
     /// Find `key`, deleting it first if its time is up.
     fn live_entry(&mut self, key: &[u8], now: u64) -> Option<&mut Entry> {
-        if self.data.get(key)?.is_expired(now) && !self.loading {
-            self.remove(key);
-            self.record(&[b"DEL", key]);
-            return None;
+        if self.data.get(key)?.is_expired(now) {
+            match self.expiry {
+                Expiry::Delete => {
+                    self.remove(key);
+                    self.record(&[b"DEL", key]);
+                    return None;
+                }
+                Expiry::Hide => return None,
+                Expiry::Ignore => {}
+            }
         }
         self.data.get_mut(key)
     }
@@ -311,19 +400,42 @@ mod tests {
     }
 
     #[test]
-    fn nothing_expires_while_loading() {
+    fn expiry_modes() {
         let mut s = Store::new();
-        s.set_loading(true);
         s.set(b"k".to_vec(), b"v".to_vec(), Some(NOW));
+        s.expiry = Expiry::Ignore;
         assert_eq!(s.get(b"k", NOW + secs(5)), Some(b"v".to_vec()));
-        s.set_loading(false);
+        s.expiry = Expiry::Hide;
         assert_eq!(s.get(b"k", NOW + secs(5)), None);
+        assert_eq!(s.len(), 1, "hidden, not deleted");
+        assert!(s.pending.is_empty(), "no DEL logged");
+        s.expiry = Expiry::Delete;
+        assert_eq!(s.get(b"k", NOW + secs(5)), None);
+        assert_eq!(s.len(), 0);
+    }
+
+    #[test]
+    fn snapshot_skips_expired_and_replace_all_loads() {
+        let mut s = Store::new();
+        s.set(b"a".to_vec(), b"1".to_vec(), None);
+        s.set(b"b".to_vec(), b"2".to_vec(), Some(NOW + secs(5)));
+        s.set(b"old".to_vec(), b"3".to_vec(), Some(NOW));
+        let mut snap = s.snapshot(NOW);
+        snap.sort_by(|x, y| x.key.cmp(&y.key));
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[1].expires_at, Some(NOW + secs(5)));
+
+        let mut copy = Store::new();
+        copy.set(b"gone".to_vec(), b"x".to_vec(), None);
+        copy.replace_all(snap);
+        assert_eq!(copy.len(), 2);
+        assert_eq!(copy.get(b"gone", NOW), None);
+        assert_eq!(copy.get(b"b", NOW + secs(6)), None, "expiry kept");
     }
 
     #[test]
     fn expired_keys_are_logged_as_del() {
         let mut s = Store::new();
-        s.recording = true;
         s.set(b"a".to_vec(), b"1".to_vec(), Some(NOW));
         s.set(b"b".to_vec(), b"2".to_vec(), Some(NOW));
         assert_eq!(s.get(b"a", NOW), None); // removed on read
@@ -332,8 +444,9 @@ mod tests {
     }
 
     #[test]
-    fn nothing_logged_unless_recording() {
+    fn nothing_logged_while_loading() {
         let mut s = Store::new();
+        s.set_loading(true);
         s.record(&[b"SET", b"k", b"v"]);
         assert!(s.pending.is_empty());
     }

@@ -3,30 +3,69 @@
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::db::{parse_int, IncrError, Store};
+use crate::db::{parse_int, Expiry, IncrError, Store};
 use crate::resp::Value;
+
+/// Who sent a command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    /// A normal client.
+    Client,
+    /// The server itself: replaying the AOF, or a replica running a change
+    /// its master sent. These may write even on a replica, and see keys
+    /// whose time is up as still there (see `Expiry::Ignore`).
+    Internal,
+}
+
+/// Commands that change data. A replica refuses them from clients.
+const WRITE_COMMANDS: &[&str] = &["SET", "DEL", "UNLINK", "INCR"];
 
 /// Run one command. `request` is what the client sent, usually an array of
 /// bulk strings such as ["ECHO", "hi"].
-pub fn execute(request: Value, store: &Mutex<Store>) -> Value {
-    let args = match request {
-        Value::Array(Some(items)) => items,
-        _ => return Value::error("ERR expected a command array"),
+pub fn execute(request: Value, store: &Mutex<Store>, source: Source) -> Value {
+    // One lock per command: other clients wait until it is done, so each
+    // command sees and changes the data as one step.
+    execute_on(request, &mut store.lock().unwrap(), source)
+}
+
+/// Turn a request into its words, or an error reply if it is not an array of
+/// bulk strings.
+pub fn words(request: Value) -> Result<Vec<Vec<u8>>, Value> {
+    let Value::Array(Some(items)) = request else {
+        return Err(Value::error("ERR expected a command array"));
     };
-    // Every argument must be a bulk string; collect their bytes.
-    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(args.len());
-    for arg in args {
-        match arg {
-            Value::Bulk(Some(bytes)) => parts.push(bytes),
-            _ => return Value::error("ERR command arguments must be bulk strings"),
-        }
-    }
+    items
+        .into_iter()
+        .map(|item| match item {
+            Value::Bulk(Some(bytes)) => Ok(bytes),
+            _ => Err(Value::error("ERR command arguments must be bulk strings")),
+        })
+        .collect()
+}
+
+/// Like `execute`, for a caller that already holds the lock.
+pub fn execute_on(request: Value, store: &mut Store, source: Source) -> Value {
+    let parts = match words(request) {
+        Ok(parts) => parts,
+        Err(reply) => return reply,
+    };
     let Some((name, rest)) = parts.split_first() else {
         // An empty line: Redis replies with nothing. An empty array is close enough.
         return Value::Array(Some(vec![]));
     };
     // Command names ignore case: "ping", "PING" and "Ping" are the same.
     let name = String::from_utf8_lossy(name).to_ascii_uppercase();
+
+    let is_replica = store.repl.is_replica();
+    if source == Source::Client && is_replica && WRITE_COMMANDS.contains(&name.as_str()) {
+        return Value::error("READONLY You can't write against a read only replica.");
+    }
+    store.expiry = match source {
+        Source::Internal => Expiry::Ignore,
+        Source::Client if is_replica => Expiry::Hide,
+        Source::Client => Expiry::Delete,
+    };
+    let now = now_ms();
 
     match name.as_str() {
         "PING" => match rest {
@@ -41,19 +80,32 @@ pub fn execute(request: Value, store: &Mutex<Store>) -> Value {
         // redis-cli asks for command docs when it starts. An empty list means
         // "no docs", and the client carries on normally.
         "COMMAND" => Value::Array(Some(vec![])),
-        "GET" | "SET" | "DEL" | "EXISTS" | "INCR" => {
-            // One lock per command: other clients wait until it is done, so
-            // each command sees and changes the data as one step.
-            let mut store = store.lock().unwrap();
-            let now = now_ms();
-            match name.as_str() {
-                "GET" => get(rest, &mut store, now),
-                "SET" => set(rest, &mut store, now),
-                "DEL" => del(rest, &mut store, now),
-                "EXISTS" => exists(rest, &mut store, now),
-                _ => incr(rest, &mut store, now),
+        "GET" => get(rest, store, now),
+        "SET" => set(rest, store, now),
+        "DEL" | "UNLINK" => del(rest, store, now),
+        "EXISTS" => exists(rest, store, now),
+        "INCR" => incr(rest, store, now),
+        "DBSIZE" => Value::Integer(store.len() as i64),
+        // Only database 0 exists. Masters (Redis ones too) send SELECT 0.
+        "SELECT" => match rest {
+            [db] if db.as_slice() == b"0" => Value::Simple("OK".into()),
+            [_] => Value::error("ERR DB index is out of range"),
+            _ => wrong_args("select"),
+        },
+        "INFO" => {
+            let section = rest.first().map(|s| String::from_utf8_lossy(s).to_ascii_lowercase());
+            match section.as_deref() {
+                None | Some("replication") | Some("all") | Some("everything") => {
+                    Value::bulk(store.repl.info())
+                }
+                Some(_) => Value::bulk(""),
             }
         }
+        "BGREWRITEAOF" => match store.rewrite_aof(now) {
+            // Unlike Redis, this runs right away rather than in the background.
+            Ok(()) => Value::Simple("AOF rewritten".into()),
+            Err(e) => Value::error(format!("ERR AOF rewrite failed: {e}")),
+        },
         _ => {
             let shown: Vec<String> = rest
                 .iter()
@@ -198,7 +250,7 @@ mod tests {
     use std::time::Duration;
 
     fn run(store: &Mutex<Store>, words: &[&str]) -> Value {
-        execute(Value::Array(Some(words.iter().map(|w| Value::bulk(*w)).collect())), store)
+        execute(Value::Array(Some(words.iter().map(|w| Value::bulk(*w)).collect())), store, Source::Client)
     }
 
     fn cmd(words: &[&str]) -> Value {
@@ -299,7 +351,6 @@ mod tests {
     #[test]
     fn changes_are_logged() {
         let s = Mutex::new(Store::new());
-        s.lock().unwrap().record_without_file();
         run(&s, &["SET", "a", "1"]);
         run(&s, &["SET", "t", "x", "PXAT", "99999999999999"]);
         run(&s, &["SET", "a", "2", "NX"]); // not done, so not logged
@@ -318,6 +369,42 @@ mod tests {
             crate::resp::encode(&Value::Array(Some(cmd.iter().map(|w| Value::bulk(*w)).collect())), &mut expected);
         }
         assert_eq!(s.lock().unwrap().pending(), &expected[..]);
+    }
+
+    #[test]
+    fn replica_refuses_client_writes() {
+        let s = Mutex::new(Store::new());
+        s.lock().unwrap().repl.role = crate::replication::Role::Replica(crate::replication::ReplicaState::for_test());
+        let readonly = Value::error("READONLY You can't write against a read only replica.");
+        assert_eq!(run(&s, &["SET", "k", "v"]), readonly);
+        assert_eq!(run(&s, &["INCR", "n"]), readonly);
+        assert_eq!(run(&s, &["DEL", "k"]), readonly);
+        assert_eq!(run(&s, &["GET", "k"]), Value::Bulk(None), "reads still work");
+        // The same command from the master goes through.
+        let set = Value::Array(Some(["SET", "k", "v"].iter().map(|w| Value::bulk(*w)).collect()));
+        assert_eq!(execute(set, &s, Source::Internal), ok());
+        assert_eq!(run(&s, &["GET", "k"]), Value::bulk("v"));
+    }
+
+    #[test]
+    fn replica_hides_expired_keys_without_deleting() {
+        let s = Mutex::new(Store::new());
+        run(&s, &["SET", "k", "v", "PXAT", "1"]);
+        s.lock().unwrap().repl.role = crate::replication::Role::Replica(crate::replication::ReplicaState::for_test());
+        assert_eq!(run(&s, &["GET", "k"]), Value::Bulk(None));
+        assert_eq!(run(&s, &["DBSIZE"]), int(1), "still stored until the master sends DEL");
+    }
+
+    #[test]
+    fn small_commands() {
+        let s = Mutex::new(Store::new());
+        run(&s, &["SET", "a", "1"]);
+        assert_eq!(run(&s, &["DBSIZE"]), int(1));
+        assert_eq!(run(&s, &["UNLINK", "a"]), int(1));
+        assert_eq!(run(&s, &["SELECT", "0"]), ok());
+        assert_eq!(run(&s, &["SELECT", "1"]), Value::error("ERR DB index is out of range"));
+        let Value::Bulk(Some(info)) = run(&s, &["INFO", "replication"]) else { panic!() };
+        assert!(String::from_utf8(info).unwrap().contains("role:master"));
     }
 
     #[test]
