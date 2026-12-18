@@ -27,7 +27,11 @@ use resp::Value;
 const DEFAULT_PORT: u16 = 6380;
 const DEFAULT_AOF: &str = "appendonly.aof";
 
-#[tokio::main]
+// One thread runs every client, like Redis. All commands need the one lock on
+// the store anyway, so more threads mostly wait for each other: benchmarks
+// showed 25-40% fewer requests per second with tokio's default of one thread
+// per CPU core (see README). Slow file syncs still run on a separate thread.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
     let port = arg_value("--port", 1).and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
     let aof_path: Option<PathBuf> = if has_flag("--no-aof") {
