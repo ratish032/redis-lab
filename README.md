@@ -193,3 +193,7 @@ cargo test
   changes in memory with no limit. Redis disconnects such a replica.
 - **Chained replicas:** a replica cannot have replicas of its own.
 - **Network:** it listens on 127.0.0.1 only.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
