@@ -1,7 +1,7 @@
 //! Runs one client command and builds the reply.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::{parse_int, IncrError, Store};
 use crate::resp::Value;
@@ -45,7 +45,7 @@ pub fn execute(request: Value, store: &Mutex<Store>) -> Value {
             // One lock per command: other clients wait until it is done, so
             // each command sees and changes the data as one step.
             let mut store = store.lock().unwrap();
-            let now = Instant::now();
+            let now = now_ms();
             match name.as_str() {
                 "GET" => get(rest, &mut store, now),
                 "SET" => set(rest, &mut store, now),
@@ -69,19 +69,24 @@ pub fn execute(request: Value, store: &Mutex<Store>) -> Value {
     }
 }
 
-fn get(args: &[Vec<u8>], store: &mut Store, now: Instant) -> Value {
+fn get(args: &[Vec<u8>], store: &mut Store, now: u64) -> Value {
     match args {
         [key] => Value::Bulk(store.get(key, now)),
         _ => wrong_args("get"),
     }
 }
 
-/// SET key value [EX seconds | PX milliseconds] [NX | XX]
-fn set(args: &[Vec<u8>], store: &mut Store, now: Instant) -> Value {
+/// The time now, in milliseconds since 1 January 1970.
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// SET key value [EX seconds | PX milliseconds | EXAT unix-seconds | PXAT unix-ms] [NX | XX]
+fn set(args: &[Vec<u8>], store: &mut Store, now: u64) -> Value {
     let [key, value, options @ ..] = args else {
         return wrong_args("set");
     };
-    let mut expires_at: Option<Instant> = None;
+    let mut expires_at: Option<u64> = None;
     let mut only_if_missing = false; // NX
     let mut only_if_present = false; // XX
 
@@ -91,7 +96,7 @@ fn set(args: &[Vec<u8>], store: &mut Store, now: Instant) -> Value {
         match option.as_str() {
             "NX" if !only_if_present => only_if_missing = true,
             "XX" if !only_if_missing => only_if_present = true,
-            "EX" | "PX" if expires_at.is_none() => {
+            "EX" | "PX" | "EXAT" | "PXAT" if expires_at.is_none() => {
                 let Some(amount) = options.get(i + 1) else {
                     return syntax_error();
                 };
@@ -101,20 +106,22 @@ fn set(args: &[Vec<u8>], store: &mut Store, now: Instant) -> Value {
                 if amount <= 0 {
                     return Value::error("ERR invalid expire time in 'set' command");
                 }
+                // Turn every form into "milliseconds since 1970". `checked_`
+                // gives None instead of a wrong answer when the number is too big.
                 let amount = amount as u64;
-                let length = if option == "EX" {
-                    Duration::from_secs(amount)
-                } else {
-                    Duration::from_millis(amount)
+                let at = match option.as_str() {
+                    "EX" => amount.checked_mul(1000).and_then(|ms| now.checked_add(ms)),
+                    "PX" => now.checked_add(amount),
+                    "EXAT" => amount.checked_mul(1000),
+                    _ => Some(amount), // PXAT
                 };
-                // A huge number could go past the largest time the clock can hold.
-                let Some(t) = now.checked_add(length) else {
+                let Some(at) = at.filter(|t| *t <= i64::MAX as u64) else {
                     return Value::error("ERR invalid expire time in 'set' command");
                 };
-                expires_at = Some(t);
+                expires_at = Some(at);
                 i += 1; // the number was used too
             }
-            // Unknown words, or NX with XX, or EX/PX given twice.
+            // Unknown words, or NX with XX, or two expiry options.
             _ => return syntax_error(),
         }
         i += 1;
@@ -125,19 +132,33 @@ fn set(args: &[Vec<u8>], store: &mut Store, now: Instant) -> Value {
         return Value::Bulk(None); // condition not met: nothing stored
     }
     store.set(key.clone(), value.clone(), expires_at);
+    // Log the expiry as a fixed moment (PXAT), not "N seconds from now",
+    // so replaying the log later gives the same expiry time.
+    match expires_at {
+        Some(at) => store.record(&[b"SET", key, value, b"PXAT", at.to_string().as_bytes()]),
+        None => store.record(&[b"SET", key, value]),
+    }
     Value::Simple("OK".into())
 }
 
-fn del(args: &[Vec<u8>], store: &mut Store, now: Instant) -> Value {
+fn del(args: &[Vec<u8>], store: &mut Store, now: u64) -> Value {
     if args.is_empty() {
         return wrong_args("del");
     }
-    let removed = args.iter().filter(|key| store.delete(key, now)).count();
-    Value::Integer(removed as i64)
+    let mut removed: Vec<&[u8]> = vec![b"DEL"];
+    for key in args {
+        if store.delete(key, now) {
+            removed.push(key);
+        }
+    }
+    if removed.len() > 1 {
+        store.record(&removed);
+    }
+    Value::Integer(removed.len() as i64 - 1)
 }
 
 /// Counts each key named, so `EXISTS a a` gives 2 when `a` exists.
-fn exists(args: &[Vec<u8>], store: &mut Store, now: Instant) -> Value {
+fn exists(args: &[Vec<u8>], store: &mut Store, now: u64) -> Value {
     if args.is_empty() {
         return wrong_args("exists");
     }
@@ -145,12 +166,15 @@ fn exists(args: &[Vec<u8>], store: &mut Store, now: Instant) -> Value {
     Value::Integer(found as i64)
 }
 
-fn incr(args: &[Vec<u8>], store: &mut Store, now: Instant) -> Value {
+fn incr(args: &[Vec<u8>], store: &mut Store, now: u64) -> Value {
     let [key] = args else {
         return wrong_args("incr");
     };
     match store.incr_by(key, 1, now) {
-        Ok(n) => Value::Integer(n),
+        Ok(n) => {
+            store.record(&[b"INCR", key]);
+            Value::Integer(n)
+        }
         Err(IncrError::NotAnInteger) => not_an_integer(),
         Err(IncrError::Overflow) => Value::error("ERR increment or decrement would overflow"),
     }
@@ -259,6 +283,41 @@ mod tests {
             cmd(&["SET", "k", "v", "EX", "ten"]),
             Value::error("ERR value is not an integer or out of range")
         );
+    }
+
+    #[test]
+    fn set_absolute_expiry() {
+        let s = Mutex::new(Store::new());
+        let future = (now_ms() / 1000 + 100).to_string();
+        assert_eq!(run(&s, &["SET", "a", "v", "EXAT", &future]), ok());
+        assert_eq!(run(&s, &["GET", "a"]), Value::bulk("v"));
+        // A moment already in the past is allowed; the key is just gone.
+        assert_eq!(run(&s, &["SET", "b", "v", "PXAT", "1"]), ok());
+        assert_eq!(run(&s, &["GET", "b"]), Value::Bulk(None));
+    }
+
+    #[test]
+    fn changes_are_logged() {
+        let s = Mutex::new(Store::new());
+        s.lock().unwrap().record_without_file();
+        run(&s, &["SET", "a", "1"]);
+        run(&s, &["SET", "t", "x", "PXAT", "99999999999999"]);
+        run(&s, &["SET", "a", "2", "NX"]); // not done, so not logged
+        run(&s, &["GET", "a"]);
+        run(&s, &["INCR", "a"]);
+        run(&s, &["INCR", "t"]); // fails, so not logged
+        run(&s, &["DEL", "a", "missing"]);
+        run(&s, &["DEL", "missing"]);
+        let mut expected = Vec::new();
+        for cmd in [
+            &["SET", "a", "1"][..],
+            &["SET", "t", "x", "PXAT", "99999999999999"],
+            &["INCR", "a"],
+            &["DEL", "a"],
+        ] {
+            crate::resp::encode(&Value::Array(Some(cmd.iter().map(|w| Value::bulk(*w)).collect())), &mut expected);
+        }
+        assert_eq!(s.lock().unwrap().pending(), &expected[..]);
     }
 
     #[test]
