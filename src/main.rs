@@ -4,10 +4,16 @@
 //! `cargo run --release -- --port 7000`.
 
 mod commands;
+mod db;
 mod resp;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+use db::Store;
 
 const DEFAULT_PORT: u16 = 6380;
 
@@ -17,11 +23,26 @@ async fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     println!("redis-lab listening on 127.0.0.1:{port}");
 
+    // One store shared by every client. `Arc` lets many tasks hold it;
+    // `Mutex` lets only one of them change it at a time.
+    let store = Arc::new(Mutex::new(Store::new()));
+
+    // Background task: remove expired keys every 100 ms.
+    let sweeper_store = Arc::clone(&store);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tick.tick().await;
+            sweeper_store.lock().unwrap().sweep(Instant::now());
+        }
+    });
+
     loop {
         let (socket, addr) = listener.accept().await?;
         // Each client gets its own task, so one slow client never blocks the others.
+        let store = Arc::clone(&store);
         tokio::spawn(async move {
-            if let Err(e) = handle_client(socket).await {
+            if let Err(e) = handle_client(socket, &store).await {
                 eprintln!("client {addr}: {e}");
             }
         });
@@ -36,7 +57,7 @@ fn port_from_args() -> Option<u16> {
 }
 
 /// Serve one client until it disconnects.
-async fn handle_client(mut socket: TcpStream) -> std::io::Result<()> {
+async fn handle_client(mut socket: TcpStream, store: &Mutex<Store>) -> std::io::Result<()> {
     let mut input: Vec<u8> = Vec::with_capacity(4096);
     let mut output: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 16 * 1024];
@@ -55,7 +76,7 @@ async fn handle_client(mut socket: TcpStream) -> std::io::Result<()> {
             match resp::parse(&input[used..]) {
                 Ok(Some((request, len))) => {
                     used += len;
-                    resp::encode(&commands::execute(request), &mut output);
+                    resp::encode(&commands::execute(request, store), &mut output);
                 }
                 Ok(None) => break, // wait for more bytes
                 Err(resp::ProtocolError(msg)) => {
